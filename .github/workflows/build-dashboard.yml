@@ -43,6 +43,17 @@ jobs:
           const original = fs.readFileSync(path, 'utf8');
           if (!original.includes('BrowserRouter')) throw new Error('Unexpected router source');
           fs.writeFileSync(path, original.replaceAll('BrowserRouter', 'HashRouter'));
+          for (const file of ['src/pages/auth/AuthShared.tsx','src/components/header/Header.tsx']) {
+            const input = fs.readFileSync(file,'utf8');
+            fs.writeFileSync(file,input.replaceAll('src="/logo-1.png"', 'src={process.env.PUBLIC_URL + "/logo-1.png"}'));
+          }
+          const manifest = JSON.parse(fs.readFileSync('public/manifest.json','utf8'));
+          manifest.short_name = 'Nordik Drive';
+          manifest.name = 'Nordik Drive';
+          manifest.icons = manifest.icons.filter(icon => fs.existsSync('public/' + icon.src));
+          fs.writeFileSync('public/manifest.json', JSON.stringify(manifest, null, 2));
+          const html = fs.readFileSync('public/index.html','utf8');
+          fs.writeFileSync('public/index.html', html.replace('%PUBLIC_URL%/logo192.png', '%PUBLIC_URL%/logo-1.png').replace('<title>React App</title>','<title>Nordik Drive</title>'));
           NODE
           if [ -z "${DASHBOARD_API_ORIGIN:-}" ]; then
             curl --fail --silent --show-error --max-time 20 https://nordik-drive-react-prod-724838782318.us-west1.run.app/runtime-config.js -o /tmp/dashboard-runtime.js || true
