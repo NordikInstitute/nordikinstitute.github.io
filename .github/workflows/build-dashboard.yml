@@ -1,0 +1,99 @@
+name: Build Nordik Drive dashboard
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-dashboard.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out institutional website
+        uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Check out actual Nordik Drive source
+        uses: actions/checkout@v4
+        with:
+          repository: databasenordik/nordik-drive
+          ref: 684d3c9ae277f95e6890b734bdb968ba92a222a6
+          path: .dashboard-source
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: .dashboard-source/package-lock.json
+      - name: Configure static hosting and API
+        working-directory: .dashboard-source
+        env:
+          DASHBOARD_API_ORIGIN: ${{ vars.DASHBOARD_API_ORIGIN }}
+        run: |
+          set -eu
+          node <<'NODE'
+          const fs = require('fs');
+          const path = 'src/index.tsx';
+          const original = fs.readFileSync(path, 'utf8');
+          if (!original.includes('BrowserRouter')) throw new Error('Unexpected router source');
+          fs.writeFileSync(path, original.replaceAll('BrowserRouter', 'HashRouter'));
+          NODE
+          if [ -z "${DASHBOARD_API_ORIGIN:-}" ]; then
+            curl --fail --silent --show-error --max-time 20 https://nordik-drive-react-prod-724838782318.us-west1.run.app/runtime-config.js -o /tmp/dashboard-runtime.js || true
+          fi
+          node <<'NODE'
+          const fs = require('fs');
+          let origin = process.env.DASHBOARD_API_ORIGIN || '';
+          if (!origin && fs.existsSync('/tmp/dashboard-runtime.js')) {
+            const match = fs.readFileSync('/tmp/dashboard-runtime.js','utf8').match(/API_ORIGIN\s*:\s*"([^"]+)"/);
+            if (match) origin = match[1];
+          }
+          if (!origin) {
+            origin = 'https://nordik-drive-react-prod-724838782318.us-west1.run.app';
+            console.warn('Direct API origin not discoverable; using existing frontend proxy. Verify CORS and login before production use.');
+          }
+          const url = new URL(origin);
+          if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash || url.pathname !== '/') throw new Error('API origin must be an HTTPS origin');
+          fs.writeFileSync('public/runtime-config.js', 'window.__APP_CONFIG__ = ' + JSON.stringify({API_ORIGIN: url.origin}) + ';\n');
+          NODE
+      - name: Install locked dependencies
+        working-directory: .dashboard-source
+        run: npm ci --legacy-peer-deps
+      - name: Build actual React app
+        working-directory: .dashboard-source
+        env:
+          PUBLIC_URL: /dashboard
+          GENERATE_SOURCEMAP: 'false'
+          CI: 'false'
+        run: npm run build
+      - name: Verify and stage generated application
+        run: |
+          set -eu
+          test -f .dashboard-source/build/index.html
+          test -f .dashboard-source/build/runtime-config.js
+          test -d .dashboard-source/build/static/js
+          grep -q '/dashboard/static/' .dashboard-source/build/index.html
+          grep -q '/dashboard/runtime-config.js' .dashboard-source/build/index.html
+          if grep -qi 'http-equiv="refresh"' .dashboard-source/build/index.html; then
+            echo 'Unexpected redirect instead of React app' >&2
+            exit 1
+          fi
+          rm -rf dashboard
+          mkdir dashboard
+          cp -a .dashboard-source/build/. dashboard/
+          touch dashboard/.nojekyll
+          git add -f dashboard/
+          git diff --cached --stat
+      - name: Publish compiled files to a staging branch
+        run: |
+          set -eu
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Build Nordik Drive React application for /dashboard/'
+          git push origin "HEAD:refs/heads/dashboard-build-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
