@@ -1,0 +1,61 @@
+name: Restore complete dashboard source archive
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/restore-dashboard-source.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  restore:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - name: Fetch exact uploaded archive revision
+        uses: actions/checkout@v4
+        with:
+          repository: databasenordik/nordik-drive
+          ref: 684d3c9ae277f95e6890b734bdb968ba92a222a6
+          path: .dashboard-source
+          persist-credentials: false
+      - name: Restore all 363 original source files alongside the deployed build
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=97b537e956b35891f27f3c1d7b0ed0058d0038fe
+          test "$(git -C .dashboard-source rev-parse HEAD^{tree})" = "$expected"
+          test "$(git -C .dashboard-source ls-files | wc -l)" -eq 363
+          test -f dashboard/index.html
+          test -d dashboard/static/js
+          git -C .dashboard-source archive HEAD | tar -xf - -C dashboard
+          git add -f dashboard/
+          python3 <<'PY'
+          import subprocess
+          original = subprocess.check_output(['git','-C','.dashboard-source','ls-tree','-r','-z','HEAD'])
+          installed = subprocess.check_output(['git','ls-files','-s','-z','--','dashboard/'])
+          actual = {}
+          for record in installed.split(b'\0'):
+              if record:
+                  info, path = record.split(b'\t',1)
+                  mode, sha, stage = info.split()
+                  if stage == b'0':
+                      actual[path.removeprefix(b'dashboard/')] = (mode,sha)
+          count = 0
+          for record in original.split(b'\0'):
+              if record:
+                  info,path = record.split(b'\t',1)
+                  mode,kind,sha = info.split()
+                  if kind != b'blob' or actual.get(path) != (mode,sha):
+                      raise SystemExit(f'Archive verification failed: {path!r}')
+                  count += 1
+          assert count == 363, count
+          print(f'All {count} archive files verified by blob hash and file mode.')
+          PY
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Stage complete uploaded dashboard source archive'
+          git push origin "HEAD:refs/heads/dashboard-source-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
