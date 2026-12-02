@@ -1,0 +1,54 @@
+name: Verify dashboard hosting and API
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/verify-dashboard.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Inspect live dashboard and API configuration
+        shell: bash
+        run: |
+          set -eu
+          site='https://nordikinstitute.github.io'
+          frontend='https://nordik-drive-react-prod-724838782318.us-west1.run.app'
+          curl --fail --silent --show-error --max-time 25 "$site/dashboard/" -o /tmp/dashboard.html
+          if grep -qi 'http-equiv="refresh"' /tmp/dashboard.html; then
+            echo 'Live dashboard still contains a redirect' >&2
+            exit 1
+          fi
+          grep -q '/dashboard/static/js/' /tmp/dashboard.html
+          asset=$(grep -oE '/dashboard/static/js/main\.[A-Za-z0-9]+\.js' /tmp/dashboard.html | head -1)
+          curl --fail --silent --show-error --max-time 30 "$site$asset" -o /dev/null
+          echo 'Live React entry page and main JavaScript bundle reachable.'
+          curl --fail --silent --show-error --max-time 20 "$site/dashboard/runtime-config.js" -o /tmp/active-config.js
+          curl --silent --show-error --max-time 20 "$frontend/runtime-config.js" -o /tmp/existing-config.js || true
+          python3 <<'PY'
+          import pathlib, re, urllib.parse
+          for name in ('active','existing'):
+              p=pathlib.Path('/tmp/'+name+'-config.js')
+              if not p.exists(): continue
+              text=p.read_text(errors='replace')
+              m=re.search(r'["\']?API_ORIGIN["\']?\s*:\s*["\']([^"\']+)["\']',text)
+              if m:
+                  u=urllib.parse.urlsplit(m.group(1))
+                  if u.scheme=='https' and u.hostname and not u.username and not u.password:
+                      print(f'{name} API origin: https://{u.netloc}')
+                      if name=='active': pathlib.Path('/tmp/active-origin').write_text('https://'+u.netloc)
+              else: print(f'{name} runtime config has no discoverable API origin')
+          PY
+          if [ -f /tmp/active-origin ]; then
+            api=$(cat /tmp/active-origin)
+            echo 'Credential-free CORS preflight (no login or personal records accessed):'
+            curl --silent --show-error --max-time 25 -o /dev/null -D /tmp/api-headers -X OPTIONS "$api/api/user/login" -H "Origin: $site" -H 'Access-Control-Request-Method: POST' -H 'Access-Control-Request-Headers: content-type'
+            grep -iE '^HTTP/|^access-control-allow-origin:|^access-control-allow-credentials:|^access-control-allow-methods:' /tmp/api-headers || true
+            if ! grep -iq "^access-control-allow-origin: $site" /tmp/api-headers || ! grep -iq '^access-control-allow-credentials: true' /tmp/api-headers; then
+              echo '::warning::Cross-origin credentialed login is not confirmed; do not use real account credentials until the backend is approved and tested.'
+            fi
+          fi
